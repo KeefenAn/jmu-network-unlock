@@ -63,7 +63,7 @@ def notify_night_failure(*, now=None, connected=False, reason='本次夜间认�
     if paused():
         return False
     now = now or datetime.datetime.now()
-    if not is_blackout(now):
+    if not is_blackout(now, ignore_always=True):
         return False
     evening = now.date() - datetime.timedelta(days=1) if now.hour < 6 else now.date()
     boundary = cutoff(evening)

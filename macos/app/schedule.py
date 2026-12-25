@@ -13,6 +13,17 @@ from package_runtime import data_dir
 
 BASE = str(data_dir())
 HOLIDAY_FILE = os.path.join(BASE, "holidays.txt")
+# 全天夜间认证开关：在 app 目录放一个 always_bypass.flag 文件（或设环境变量
+# JMU_ALWAYS_BYPASS=1），所有时段都按夜间方案（办公区 IP + 教育网）认证，
+# 不再切运营商、不再做早间恢复。删掉该文件即恢复按时段切换。
+ALWAYS_BYPASS_FILE = os.path.join(BASE, "always_bypass.flag")
+
+
+def always_bypass():
+    """是否开启全天夜间认证（flag 文件存在或环境变量为 1）。"""
+    if os.environ.get("JMU_ALWAYS_BYPASS") == "1":
+        return True
+    return os.path.exists(ALWAYS_BYPASS_FILE)
 RECOVER_HOUR = 6
 PREP_MINUTES = 8
 
@@ -55,8 +66,14 @@ def cutoff(day):
     return datetime.datetime.combine(day, datetime.time(0)) + datetime.timedelta(hours=hour)
 
 
-def is_blackout(dt=None):
-    """当前是否处于夜间限制时段。凌晨 0 点到 6 点算前一晚的延续。"""
+def is_blackout(dt=None, ignore_always=False):
+    """当前是否处于夜间限制时段。凌晨 0 点到 6 点算前一晚的延续。
+
+    全天夜间认证开启时恒为 True（除非 ignore_always，用于真实时段判断，
+    如夜间失败通知只在真的到了限制时段才发）。
+    """
+    if not ignore_always and always_bypass():
+        return True
     dt = dt or datetime.datetime.now()
     if dt.date() in load_holidays():
         return False
@@ -68,7 +85,9 @@ def is_blackout(dt=None):
 
 
 def should_prepare_bypass(dt=None):
-    """是否处于断网前 8 分钟的准备窗口（节假日不准备）。"""
+    """是否处于断网前 8 分钟的准备窗口（节假日不准备；全天夜间时无需准备）。"""
+    if always_bypass():
+        return False
     dt = dt or datetime.datetime.now()
     boundary = cutoff(dt.date())
     if not boundary:
@@ -80,13 +99,20 @@ def should_prepare_bypass(dt=None):
 def should_run(dt=None):
     """自动切换任务本轮是否该干活：夜间/准备时段每 2 分钟一次，其余看恢复窗口。"""
     dt = dt or datetime.datetime.now()
+    if always_bypass():
+        return dt.minute % 2 == 0
     if should_prepare_bypass(dt) or is_blackout(dt):
         return dt.minute % 2 == 0
     return is_carrier_recovery_time(dt)
 
 
 def is_carrier_recovery_time(dt=None):
-    """白天恢复运营商的时间窗：06:00 后每半小时的头 2 分钟，且不在夜间/准备时段。"""
+    """白天恢复运营商的时间窗：06:00 后每半小时的头 2 分钟，且不在夜间/准备时段。
+
+    全天夜间认证开启时永不恢复运营商。
+    """
+    if always_bypass():
+        return False
     dt = dt or datetime.datetime.now()
     return (dt.hour >= RECOVER_HOUR and dt.minute % 30 < 2 and
             not is_blackout(dt) and not should_prepare_bypass(dt))
