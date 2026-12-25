@@ -17,6 +17,8 @@ import math
 import os
 from pathlib import Path
 import re
+import socket
+import struct
 import subprocess
 import threading
 import time
@@ -50,31 +52,131 @@ def read_config(path):
     return dict(user=user, pwd=password, oip=address, omask=mask, svc=service)
 
 
-def probe_network(src_ip=None, *, timeout=6, component='network'):
+def _dhcp_dns_servers(device):
+    """从 DHCP 租约读校园网 DNS（ipconfig getoption），绕开系统解析器。
+
+    开 Shadowrocket 等 TUN 代理时系统 DNS 会返回 fake-ip（198.18.x.x），
+    拿它绑有线网卡探测必然失败，曾导致调度器误判掉线、每 2 分钟杀掉
+    认证核心重认证。直接问 DHCP 下发的 DNS 拿真实地址可避开 fake-ip。
+    """
+    try:
+        result = subprocess.run(['ipconfig', 'getoption', device, 'domain_name_server'],
+                                capture_output=True, timeout=5)
+        text = result.stdout.decode('ascii', errors='replace')
+        return [s for s in text.split() if re.fullmatch(r'[0-9.]+', s)]
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+
+
+def _dns_a_query(host, server, src_ip=None, device=None, timeout=2.0):
+    """最小 DNS A 查询：UDP 直连指定 DNS 服务器，返回 IPv4 列表（失败返回 []）。"""
+    txid = struct.unpack('>H', os.urandom(2))[0]
+    question = b''.join(bytes([len(part)]) + part.encode('ascii')
+                         for part in host.split('.')) + b'\x00'
+    packet = struct.pack('>HHHHHH', txid, 0x0100, 1, 0, 0, 0) + question + struct.pack('>HH', 1, 1)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(timeout)
+        if device:
+            try:
+                # IP_BOUND_IF(25)：把套接字绑到有线网口，查询不进 VPN 的 utun。
+                sock.setsockopt(socket.IPPROTO_IP, 25,
+                                struct.pack('I', socket.if_nametoindex(device)))
+            except (OSError, AttributeError):
+                pass
+        if src_ip:
+            sock.bind((src_ip, 0))
+        sock.sendto(packet, (server, 53))
+        data, _ = sock.recvfrom(2048)
+    except OSError:
+        return []
+    finally:
+        sock.close()
+    try:
+        rid, flags, qd, an = struct.unpack('>HHHH', data[:8])
+        if rid != txid or not flags & 0x8000 or an == 0:
+            return []
+        offset = 12
+        for _ in range(qd):
+            while data[offset]:
+                offset += data[offset] + 1
+            offset += 5  # 根标签 0 + qtype + qclass
+        ips = []
+        for _ in range(an):
+            if data[offset] & 0xC0 == 0xC0:
+                offset += 2
+            else:
+                while data[offset]:
+                    offset += data[offset] + 1
+                offset += 1
+            rtype, _rclass, _ttl, rdlen = struct.unpack('>HHIH', data[offset:offset + 10])
+            offset += 10
+            if rtype == 1 and rdlen == 4:
+                ips.append(socket.inet_ntoa(data[offset:offset + 4]))
+            offset += rdlen
+        return ips
+    except (struct.error, IndexError):
+        return []
+
+
+def _curl_probe(url, interface, resolve_ip, per_probe, component, started):
+    args = ['curl', '-sS', '--noproxy', '*', '--connect-timeout', str(min(2, per_probe)),
+            '--max-time', str(per_probe), '-o', '/dev/null', '-w', '%{http_code}']
+    if interface:
+        # 传网口名（en6）而非源 IP：libcurl 在 macOS 上据此绑接口（IP_BOUND_IF），
+        # 流量强制走有线，不被 VPN 的默认路由吸进 utun。
+        args += ['--interface', interface]
+    if resolve_ip:
+        host = url.split('/')[2]
+        args += ['--resolve', '%s:80:%s' % (host, resolve_ip)]
+    try:
+        result = subprocess.run(args + [url], capture_output=True,
+                                timeout=per_probe + 0.2)
+        code = result.stdout.decode('ascii', errors='replace').strip()
+        ok = result.returncode == 0 and code == '204'
+        event(component, '联网检测', level='DEBUG', source=interface or '系统默认出口', url=url,
+              curl_exit=result.returncode, http_status=code, online=ok,
+              elapsed=round(time.monotonic() - started, 3))
+        return ok
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        event(component, '联网检测失败', level='WARNING', source=interface or '系统默认出口',
+              url=url, reason=type(exc).__name__, elapsed=round(time.monotonic() - started, 3))
+        return False
+
+
+def probe_network(src_ip=None, *, device=None, timeout=6, component='network'):
+    """有线联网探测，抗 VPN 干扰：真实 DNS + 绑网口，避开 fake-ip 与 utun 路由。"""
     started = time.monotonic()
     deadline = started + max(0, timeout)
+    if src_ip and not device:
+        try:
+            from nic_manager import resolve_nic
+            adapter = resolve_nic()
+            if adapter.get('ip') == src_ip:
+                device = adapter['device']
+        except Exception:
+            pass
+    dns_servers = _dhcp_dns_servers(device) if device else []
     for url in PROBES:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         per_probe = min(3.0, remaining)
-        args = ['curl', '-sS', '--noproxy', '*', '--connect-timeout', str(min(2, per_probe)),
-                '--max-time', str(per_probe), '-o', '/dev/null', '-w', '%{http_code}']
-        if src_ip:
-            args += ['--interface', src_ip]
-        try:
-            result = subprocess.run(args + [url], capture_output=True,
-                                    timeout=per_probe + 0.2)
-            code = result.stdout.decode('ascii', errors='replace').strip()
-            ok = result.returncode == 0 and code == '204'
-            event(component, '联网检测', level='DEBUG', source=src_ip or '系统默认出口', url=url,
-                  curl_exit=result.returncode, http_status=code, online=ok,
-                  elapsed=round(time.monotonic() - started, 3))
-            if ok:
+        host = url.split('/')[2]
+        real_ips = []
+        for server in dns_servers:
+            real_ips = _dns_a_query(host, server, src_ip=src_ip, device=device,
+                                    timeout=min(1.5, per_probe))
+            if real_ips:
+                break
+        if real_ips:
+            if _curl_probe(url, device, real_ips[0], per_probe, component, started):
                 return True
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            event(component, '联网检测失败', level='WARNING', source=src_ip or '系统默认出口',
-                  url=url, reason=type(exc).__name__, elapsed=round(time.monotonic() - started, 3))
+            continue
+        # 拿不到真实地址（无 DHCP DNS 或未认证时 DNS 不通）：退回系统解析，
+        # 但仍绑网口名强制走有线。
+        if _curl_probe(url, device or src_ip, None, per_probe, component, started):
+            return True
     return False
 
 
@@ -238,7 +340,7 @@ def probe_device(device, *, timeout=4, component='authentication'):
     if adapter['device'].casefold() != device.casefold() or not adapter.get('ip'):
         event(component, '所选网卡已改变或没有地址', level='WARNING', expected_device=device)
         return False
-    return probe_network(adapter['ip'], timeout=timeout, component=component)
+    return probe_network(adapter['ip'], device=device, timeout=timeout, component=component)
 
 
 def wait_authentication(mode, device=None, timeout=35, interval=1, *, component='authentication'):

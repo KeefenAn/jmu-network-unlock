@@ -12,7 +12,7 @@ import time
 
 from package_runtime import data_dir
 from runtime_log import event
-from runtime_support import (read_config, probe_network, auth_mode,
+from runtime_support import (read_config, probe_network, auth_mode, process_info,
                              stop_core, start_core, auth_state, wait_authentication,
                              server_confirmed, server_status, read_auth_state,
                              monitor_stability)
@@ -203,13 +203,40 @@ def main():
         accepted_bypass = server_confirmed("bypass", nic)
         event("scheduler", "切换决策", level='DEBUG', current_mode=mode, night=night, prepare=prepare,
               online=healthy, bypass_server_confirmed=accepted_bypass, service=conf["svc"])
-        if night and healthy and accepted_bypass and not args.force:
-            record_switch("VERIFIED", "bypass", "夜间认证已确认，有线当前可上网", connected=True)
-            return 0
+        if (night or prepare) and accepted_bypass and not args.force:
+            # 防抖：认证核心还活着且服务器已确认成功时，单次联网探测失败
+            # （开 VPN 时 fake-ip/utun 路由干扰、瞬时丢包）绝不杀核心重认证，
+            # 否则每 2 分钟一轮调度就会把连接打掉一次。连续 3 轮探测都失败
+            # （约 6 分钟）才认定真掉线并重认证；核心进程已退出则立即重认证。
+            try:
+                core_alive = any(r["mode"] == "bypass" for r in process_info())
+            except RuntimeError:
+                core_alive = False
+            if core_alive:
+                if healthy:
+                    if previous_switch.get("probe_fail_streak"):
+                        record_switch("VERIFIED", "bypass", "夜间认证已确认，有线当前可上网",
+                                      connected=True, probe_fail_streak=0)
+                    elif night:
+                        record_switch("VERIFIED", "bypass", "夜间认证已确认，有线当前可上网",
+                                      connected=True)
+                    return 0
+                streak = previous_switch.get("probe_fail_streak", 0)
+                streak = streak if isinstance(streak, int) and streak >= 0 else 0
+                last_fail = previous_switch.get("probe_fail_at", 0)
+                if not isinstance(last_fail, (int, float)) or time.time() - last_fail >= 90:
+                    streak += 1
+                if streak < 3:
+                    record_switch("VERIFIED", "bypass",
+                                  "认证核心在线，联网探测失败第 %d 次，暂不重认证（防 VPN/探测误判）" % streak,
+                                  connected=True, probe_fail_streak=streak,
+                                  probe_fail_at=time.time())
+                    return 0
+                log("连续 %d 轮联网探测失败，认定掉线，重新认证" % streak)
+                record_switch("PENDING", "bypass", "连续探测失败，重新认证",
+                              probe_fail_streak=0)
         if night and not accepted_bypass:
             notify_night_failure(now=now, connected=healthy, reason="已到限制时段，提前夜间认证仍未确认")
-        if prepare and healthy and accepted_bypass and not args.force:
-            return 0
         desired = "bypass"
         state = read_auth_state()
         age = max(0, time.time() - state.get("started", 0))
